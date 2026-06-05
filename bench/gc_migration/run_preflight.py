@@ -62,6 +62,15 @@ def _build(tpu: Path, name: str, opt: str) -> Path:
              str(td_p / "in.ll"), "-o", str(td_p / "opt.ll")],
             check=True,
         )
+        # Post-opt fixups: strip lifetime markers off gcroot'd allocas
+        # (llc stack coloring corrupts StackEntry otherwise) and drop
+        # duplicate gcroot intrinsics that jump threading clones onto
+        # the same slot (segfaults llc inside Shadow Stack GC Lowering
+        # otherwise — see linked_list.tpu at -O2).
+        from tuppu.driver import scrub_post_opt_ir
+        (td_p / "opt.ll").write_text(
+            scrub_post_opt_ir((td_p / "opt.ll").read_text()),
+        )
         subprocess.run(
             ["llc", "-filetype=obj", "-relocation-model=pic",
              str(td_p / "opt.ll"), "-o", str(td_p / "opt.o")],

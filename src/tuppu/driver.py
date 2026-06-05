@@ -185,6 +185,131 @@ def _inject_gc_strategy(ir_text: str, fns: set[str]) -> str:
     return _DEFINE_LINE_RE.sub(repl, ir_text)
 
 
+# Allocas reached via @llvm.gcroot are semantically live for the entire
+# function, but LLVM's inliner (running in opt) adds lifetime markers
+# around inlined allocas to enable stack coloring in the caller. After
+# the Shadow Stack GC Lowering pass replaces a gcroot'd alloca with a
+# StackEntry root slot, the surviving lifetime.end marker tells llc the
+# slot is dead — and llc's stack coloring reuses it. The reused slot
+# overlaps the StackEntry's `.next` field, so when the function pops on
+# return the chain head reads garbage left by the unrelated local.
+#
+# The fix: scrub lifetime.{start,end} markers that reference any alloca
+# also referenced by an @llvm.gcroot intrinsic. Slot names are scoped
+# to each function (SSA names share a fn-local namespace), so the scrub
+# walks `define ... { ... }` blocks one at a time.
+#
+# Only relevant when opt is run externally; llvmlite's default
+# emit_object pipeline doesn't inline so there are no inserted markers
+# to strip. We apply the scrub defensively anyway — a no-op when
+# nothing matches, cheap when something does.
+
+_GCROOT_SLOT_RE = _re.compile(
+    r'@llvm\.gcroot\(ptr (?:nonnull )?(%[\w.]+)',
+)
+_GCROOT_CALL_RE = _re.compile(
+    r'^\s*call void @llvm\.gcroot\(ptr (?:nonnull )?(%[\w.]+)[^)]*\)\s*$\n?',
+    _re.MULTILINE,
+)
+_LIFETIME_CALL_RE = _re.compile(
+    r'^\s*call void @llvm\.lifetime\.(?:start|end)'
+    r'\.p0\(i64 \d+, ptr (?:nonnull )?(%[\w.]+)\)\s*$\n?',
+    _re.MULTILINE,
+)
+_FN_OPEN_RE = _re.compile(r'^define [^{]*\{', _re.MULTILINE)
+
+
+def _walk_fn_bodies(ir_text: str, transform):
+    """Helper that walks each `define ... { ... }` block, hands its body
+    (between the opening `{` and matching `}`) to `transform`, and
+    splices the result back in. Bodies can contain nested `{` (struct
+    types, metadata) so a depth counter is required."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = _FN_OPEN_RE.search(ir_text, pos)
+        if m is None:
+            out.append(ir_text[pos:])
+            break
+        out.append(ir_text[pos:m.end()])
+        depth = 1
+        i = m.end()
+        while depth > 0 and i < len(ir_text):
+            c = ir_text[i]
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+            i += 1
+        body = ir_text[m.end():i - 1]
+        out.append(transform(body))
+        out.append('}')
+        pos = i
+    return ''.join(out)
+
+
+def strip_inliner_lifetime_on_gcroots(ir_text: str) -> str:
+    """Remove `@llvm.lifetime.{start,end}` calls that reference allocas
+    rooted by `@llvm.gcroot`. The inliner inserts those calls when
+    inlining a helper; they conflict with gcroot's whole-function
+    lifetime semantics and let llc's stack coloring corrupt the
+    StackEntry. Call between `opt` and `llc` (or before `emit_object`)
+    in any pipeline that runs opt — including the bench harnesses and
+    any future `tuppu --opt-level=...` switch.
+
+    Idempotent. Per-function scoped so a slot named `%gc.shadow.i` in
+    one fn doesn't accidentally cause stripping in another."""
+    def scrub(body: str) -> str:
+        slots = set(_GCROOT_SLOT_RE.findall(body))
+        if not slots:
+            return body
+        return _LIFETIME_CALL_RE.sub(
+            lambda mm: '' if mm.group(1) in slots else mm.group(0),
+            body,
+        )
+    return _walk_fn_bodies(ir_text, scrub)
+
+
+def dedupe_gcroot_intrinsics(ir_text: str) -> str:
+    """Drop duplicate `@llvm.gcroot` calls that target the same slot
+    within one function. The Shadow Stack GC Lowering pass assumes each
+    slot is rooted exactly once and erases the intrinsic during
+    lowering; a second `@llvm.gcroot` on the same slot lands on freed
+    instruction memory in `Instruction::eraseFromParent()`, segfaulting
+    llc inside the pass. linked_list.tpu reproduces this at -O2.
+
+    The duplicates aren't in the IR we emit — opt's jump threading /
+    tail duplication can clone an inlined helper's body (including its
+    gcroot intrinsic) into multiple basic blocks while leaving the
+    underlying alloca single. Each cloned gcroot references the same
+    slot value, which the strategy emitter then tries to process twice.
+
+    Keep the first gcroot for each slot; drop the rest. The strategy
+    emitter treats a single gcroot as covering the whole function, so
+    one is enough — the duplicates were never adding tracking, just
+    bookkeeping the optimizer accidentally cloned."""
+    def scrub(body: str) -> str:
+        seen: set[str] = set()
+        def keep_first(mm: _re.Match[str]) -> str:
+            slot = mm.group(1)
+            if slot in seen:
+                return ''
+            seen.add(slot)
+            return mm.group(0)
+        return _GCROOT_CALL_RE.sub(keep_first, body)
+    return _walk_fn_bodies(ir_text, scrub)
+
+
+def scrub_post_opt_ir(ir_text: str) -> str:
+    """Apply every post-opt fixup the Tuppu pipeline needs before llc.
+    Currently: lifetime markers off rooted slots, then duplicate gcroot
+    intrinsics. Each is idempotent and a no-op on IR that hasn't been
+    through opt."""
+    return dedupe_gcroot_intrinsics(
+        strip_inliner_lifetime_on_gcroots(ir_text),
+    )
+
+
 def check_sources(sources: list[tuple[str, str]]) -> None:
     """Parse and typecheck a list of (label, source_text) pairs without
     emitting IR. Used by `tuppu check` for fast feedback. Raises
@@ -216,7 +341,10 @@ def compile_to_ir(source: str) -> str:
 def emit_object(ir_text: str, out: Path) -> None:
     """Lower Tuppu-emitted LLVM IR to a native object file. No
     optimization passes run — see GC_REQS.md and LIMITATIONS.md
-    for why."""
+    for why. The inliner-vs-gcroot scrub is a defensive no-op when
+    the caller hasn't run opt; the bench harnesses (and any
+    `--opt-level` shim) call this with already-opt'd IR and need it."""
+    ir_text = scrub_post_opt_ir(ir_text)
     llvm.initialize_native_target()
     llvm.initialize_native_asmprinter()
     ref = llvm.parse_assembly(ir_text)
