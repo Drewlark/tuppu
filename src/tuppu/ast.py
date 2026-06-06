@@ -407,18 +407,12 @@ class YieldStmt:
     col:  int = _pos()
 
 @dataclass
-class ReleaseStmt:
-    name: str
-    line: int = _pos()
-    col:  int = _pos()
-
-@dataclass
 class ExprStmt:
     expr: Expr
     line: int = _pos()
     col:  int = _pos()
 
-Stmt = Union[Binding, Assign, While, ForStmt, YieldStmt, ReleaseStmt, ExprStmt]
+Stmt = Union[Binding, Assign, While, ForStmt, YieldStmt, ExprStmt]
 
 
 # --- top level --------------------------------------------------------------

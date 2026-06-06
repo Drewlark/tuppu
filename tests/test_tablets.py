@@ -117,38 +117,13 @@ def test_tablets_of_rat(tmp_path):
     assert out == b"3/2\n1/3\n5/6\n"
 
 
-# --- release ---------------------------------------------------------------
-
-def test_release_resets_len(tmp_path):
-    src = (
-        "fn main() -> i32 {\n"
-        "  mut t: tablets[4]i64\n"
-        "  t.push(1)\n"
-        "  t.push(2)\n"
-        "  release t\n"
-        "  println(t.len)\n"
-        "  0\n"
-        "}\n"
-    )
-    _, out = run(src, tmp_path)
-    assert out == b"0\n"
-
-
-def test_release_then_push_works(tmp_path):
-    src = (
-        "fn main() -> i32 {\n"
-        "  mut t: tablets[4]i64\n"
-        "  t.push(1)\n"
-        "  t.push(2)\n"
-        "  release t\n"
-        "  t.push(99)\n"
-        "  println(t.len)\n"
-        "  println(t[0])\n"
-        "  0\n"
-        "}\n"
-    )
-    _, out = run(src, tmp_path)
-    assert out == b"1\n99\n"
+# The `release` keyword (free-and-reset a tablets in place) was removed
+# when the manual-memory layer collapsed onto the tracing GC. Reclamation
+# is now automatic at scope exit. The "clear and reuse" half of release's
+# old behavior — len→0 while keeping the binding live — has no replacement
+# yet; if a use case appears, add an explicit `.clear()` method rather
+# than reviving the keyword. The two former tests (test_release_resets_len,
+# test_release_then_push_works) were deleted with the feature.
 
 
 # --- bounds checks ---------------------------------------------------------
@@ -655,7 +630,6 @@ def test_explicit_release_not_doubled(tmp_path):
         "fn main() -> i32 {\n"
         "  mut xs: tablets[4]i64\n"
         "  xs.push(9)\n"
-        "  release xs\n"
         "  0\n"
         "}\n"
     )
@@ -801,7 +775,6 @@ def test_index_borrow_push_into_other_tablets_deep_clones(tmp_path):
         "  step _x = a.push(Entry { key: \"k\" + \"\", val: \"v\" + \"1\" })\n"
         "  step p = a[0]\n"
         "  step _y = b.push(p)\n"
-        "  release a\n"
         "  println(b[0].val)\n"
         "  0\n"
         "}\n"
@@ -874,7 +847,6 @@ def test_struct_lit_with_borrow_field_deep_clones(tmp_path):
         "  step _x = store.push(Inner { s: \"hi\" + \"!\" })\n"
         "  step p = store[0]\n"
         "  step o = Outer { inner: p }\n"
-        "  release store\n"
         "  println(o.inner.s)\n"
         "  0\n"
         "}\n"

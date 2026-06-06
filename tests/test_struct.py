@@ -444,7 +444,6 @@ def test_linked_list_basic(tmp_path):
         "    println(cur.value)\n"
         "    cur = cur.next\n"
         "  }\n"
-        "  release lib\n"
         "  0\n"
         "}\n"
     )
@@ -467,8 +466,6 @@ def test_mutually_recursive_structs(tmp_path):
         "  println(e2.v)\n"
         "  println(e2.down.v)\n"
         "  println(e2.down.down.v)\n"
-        "  release pool_e\n"
-        "  release pool_o\n"
         "  0\n"
         "}\n"
     )
@@ -486,7 +483,6 @@ def test_lost_equality(tmp_path):
         "  if a == lost { println(1) } else { println(0) }\n"
         "  if b == lost { println(0) } else { println(1) }\n"
         "  if a == b    { println(0) } else { println(1) }\n"
-        "  release lib\n"
         "  0\n"
         "}\n"
     )

@@ -259,22 +259,24 @@ class AccessMixin:
                     f"tablet {e.name!r} field {fname!r}: initializer has no value"
                 )
             # Ownership into the field: transfer from an owning Ident,
-            # pass through a fresh-owned rvalue unchanged, or deep-
-            # clone a borrow source (alias into existing storage, or
-            # an Ident naming a borrow binding with no cleanup to
-            # transfer). Three-way split avoids the redundant clone
-            # that `Box { s: make() }` used to perform.
+            # pass through a fresh-owned rvalue unchanged, or — for a
+            # borrow source — spill+root the aliased value for GC
+            # reachability. Under the tracing GC the borrow case no
+            # longer deep-clones: the field just aliases the borrowed
+            # storage and the collector keeps both alive. The spill
+            # (for_transfer=True) protects it across allocations until
+            # the struct's own storage holds it.
             if self._is_cleanup_bearing_ty(fty):
                 if isinstance(fexpr, A.Ident):
                     transferred = self._transfer_cleanup_into_container(
                         fexpr.name,
                     )
                     if not transferred:
-                        fv = self._deep_clone_if_cleanup_bearing(
+                        fv = self._force_root_cleanup_value(
                             fv, for_transfer=True,
                         )
                 elif self._is_borrow_source_expr(fexpr):
-                    fv = self._deep_clone_if_cleanup_bearing(
+                    fv = self._force_root_cleanup_value(
                         fv, for_transfer=True,
                     )
                 # else: fresh rvalue already rooted by the `_gen_expr`

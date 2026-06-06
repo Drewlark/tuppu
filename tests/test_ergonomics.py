@@ -232,7 +232,6 @@ def test_for_over_tablets(tmp_path):
         "  t.push(30)\n"
         "  mut sum: i64 = 0\n"
         "  for x in t { sum += x }\n"
-        "  release t\n"
         "  println(sum)\n"
         "  0\n"
         "}\n"

@@ -45,7 +45,6 @@ class Tok(Enum):
     BUFFER = auto()      # emitted by `buffer` keyword — fixed-size byte buffer
     IVEC = auto()        # emitted by `ivec` keyword — indirect vector (array of pointers)
     DVEC = auto()        # emitted by `dvec` keyword — direct vector (contiguous T values)
-    RELEASE = auto()
     STRUCT = auto()      # emitted by `tablet` keyword — product type decl
     WEDGE = auto()       # emitted by `wedge` keyword — handle type (tablet ref)
     SEAL = auto()        # emitted by `seal` keyword — sum type decl
@@ -139,7 +138,6 @@ KEYWORDS: dict[str, Tok] = {
     # "wedge-writing", so a wedge is the atom of a Mesopotamian mark:
     # a single small reference to something larger.
     "wedge": Tok.WEDGE,
-    "release": Tok.RELEASE,
     # `seal Name { Variant, Variant(T), ... }` declares a sum type.
     # Kotlin/Scala precedent: a cylinder seal produces one of a fixed
     # set of stamp designs — here, one of a fixed set of variants.

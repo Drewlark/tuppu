@@ -1,7 +1,7 @@
 """Statement codegen: `_gen_stmt` dispatcher, loop handlers (`_gen_for*`,
-`_gen_while`, `_emit_counted_loop`), `_gen_yield`, `_gen_release`,
-`_gen_binding`, and the cleanup-frame / GC-root / struct + seal
-clone/release machinery that binding and yield both depend on.
+`_gen_while`, `_emit_counted_loop`), `_gen_yield`, `_gen_binding`, and
+the cleanup-frame / GC-root / struct + seal clone/release machinery
+that binding and yield both depend on.
 Extracted from `codegen/__init__.py` as `StmtMixin`."""
 from __future__ import annotations
 
@@ -29,8 +29,6 @@ class StmtMixin:
             self._gen_for(s); return
         if isinstance(s, A.YieldStmt):
             self._gen_yield(s); return
-        if isinstance(s, A.ReleaseStmt):
-            self._gen_release(s); return
         if isinstance(s, A.ExprStmt):
             # The `_gen_expr` chokepoint has already rooted any
             # cleanup-bearing rvalue produced by `s.expr`; discard
@@ -38,25 +36,6 @@ class StmtMixin:
             self._gen_expr(s.expr)
             return
         raise CodegenError(f"statement not supported yet: {type(s).__name__}")
-
-    def _gen_release(self, s: A.ReleaseStmt) -> None:
-        var = self._lookup(s.name)
-        info = self._tablets_info_for(var.value_ty)
-        if info is None:
-            raise CodegenError(f"release requires a tablets, got {var.value_ty}")
-        if not var.is_mut:
-            raise CodegenError(f"cannot release step-bound tablets {s.name!r}")
-        assert self.builder is not None
-        self.builder.call(self._get_tablets_release(info), [var.ir_ref])
-        # Remove this variable from its cleanup frame so the auto-
-        # release at scope exit doesn't double-free. We walk frames
-        # outermost-in since explicit release can target an outer
-        # binding shadowed by an inner one (unusual but legal).
-        for frame in reversed(self._cleanup_frames):
-            for i, (_fn, _ptr, name) in enumerate(frame):
-                if name == s.name:
-                    frame.pop(i)
-                    return
 
     def _gen_for(self, f: A.ForStmt) -> None:
         """Generate a `for name in iter { body }` loop.
@@ -1336,11 +1315,11 @@ class StmtMixin:
                     a.value.name,
                 )
                 if not transferred:
-                    coerced = self._deep_clone_if_cleanup_bearing(
+                    coerced = self._force_root_cleanup_value(
                         coerced, for_transfer=True,
                     )
             elif self._is_borrow_source_expr(a.value):
-                coerced = self._deep_clone_if_cleanup_bearing(
+                coerced = self._force_root_cleanup_value(
                     coerced, for_transfer=True,
                 )
         self.builder.store(coerced, slot_ptr)

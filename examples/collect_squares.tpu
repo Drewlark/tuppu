@@ -3,7 +3,7 @@
 //
 // Demonstrates the full tablets lifecycle: zero-init via `mut x: T` (no
 // initializer), repeated `.push(v)` with automatic chunk allocation, O(i/N)
-// indexed access, and explicit `release` of the whole chain.
+// indexed access, and automatic reclamation by the GC at scope exit.
 
 fn squares_up_to(n: i64) -> i64 {
   mut xs: tablets[4]i64
@@ -23,8 +23,8 @@ fn squares_up_to(n: i64) -> i64 {
     total = total + xs[k]
     k = k + 1
   }
-  release xs
   total
+  // `xs` is reclaimed by the GC once it's no longer reachable.
 }
 
 fn main() -> i32 {

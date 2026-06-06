@@ -190,10 +190,6 @@ class EffectAnalyzer:
             if node.value is not None:
                 self._visit(node.value, ctx)
             return
-        if isinstance(node, A.ReleaseStmt):
-            # `release x` frees any heap x owns — conservative on x.
-            self._mark_full(ctx, node.name)
-            return
 
         # Expressions
         if isinstance(node, A.Call):

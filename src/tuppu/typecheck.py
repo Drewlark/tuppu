@@ -1958,7 +1958,6 @@ class Checker:
         if isinstance(s, A.While):         return self._tc_while(s)
         if isinstance(s, A.ForStmt):       return self._tc_for(s)
         if isinstance(s, A.YieldStmt):     return self._tc_yield(s)
-        if isinstance(s, A.ReleaseStmt):   return self._tc_release(s)
         if isinstance(s, A.ExprStmt):
             # `if` used as a bare statement — the value is provably
             # discarded, so arms don't need to unify. Mark the node
@@ -2075,14 +2074,6 @@ class Checker:
                 f"yield: value has type {val_ty}, fn {self.current_fn!r} "
                 f"returns {expected}",
                 y.line, y.col,
-            )
-
-    def _tc_release(self, r: A.ReleaseStmt) -> None:
-        ty = self._lookup(r.name, r.line, r.col)
-        if not isinstance(ty, TyTablets):
-            raise CheckError(
-                f"release: {r.name!r} is {ty}, not a tablets value",
-                r.line, r.col,
             )
 
     # --- expressions ------------------------------------------------

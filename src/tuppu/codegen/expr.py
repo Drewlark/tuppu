@@ -289,7 +289,7 @@ class ExprMixin:
                 and tail_val is not None
                 and isinstance(b.tail, (A.Field, A.Index))
             ):
-                tail_val = self._deep_clone_if_cleanup_bearing(
+                tail_val = self._force_root_cleanup_value(
                     tail_val, for_transfer=True,
                 )
             # Emit cleanups for this frame on fall-through (not on early
@@ -360,7 +360,6 @@ class ExprMixin:
         # Innermost-first: with variable shadowing (inner scope
         # re-binds `x`), `_lookup` returns the inner, so cleanup
         # eviction should also target the inner frame's entry.
-        # Matches `_gen_release`'s walk order.
         for frame in reversed(self._cleanup_frames):
             for i, (_fn, _ptr, fname) in enumerate(frame):
                 if fname == entry_name:

@@ -60,10 +60,11 @@ def test_reassign_str_after_push_no_uaf(tmp_path):
     assert out == b"alice\nbob\n"
 
 
-def test_explicit_release_after_tablets_transfer_no_crash(tmp_path):
-    # `step g = Group { members: src }; release src`. The struct-lit
-    # transferred src's chunks into g. The explicit release must NOT
-    # walk and free those chunks again.
+def test_tablets_transfer_into_struct_field_no_crash(tmp_path):
+    # `step g = Group { members: src }` moves src's chunks into g.
+    # Under the tracing GC both `src` and `g.members` may alias the
+    # same chunks; the collector keeps them alive while reachable and
+    # reclaims them once neither is. No double-free, correct reads.
     src = (
         "tablet Group { members: tablets[4]str }\n"
         "fn main() -> i32 {\n"
@@ -71,7 +72,6 @@ def test_explicit_release_after_tablets_transfer_no_crash(tmp_path):
         "  step _a = src.push(\"al\" + \"ice\")\n"
         "  step _b = src.push(\"bo\" + \"b\")\n"
         "  step g = Group { members: src }\n"
-        "  release src\n"
         "  println(g.members[0])\n"
         "  println(g.members[1])\n"
         "  0\n"
@@ -235,7 +235,6 @@ def test_assign_struct_field_from_borrow_deep_clones(tmp_path):
         "  step _x = store.push(\"original\" + \"!\")\n"
         "  mut b: Box = Box { s: \"init\" + \"!\" }\n"
         "  b.s = store[0]\n"
-        "  release store\n"
         "  println(b.s)\n"
         "  0\n"
         "}\n"
@@ -483,7 +482,6 @@ def test_seal_deep_clone_from_borrow(tmp_path):
         "  step _x = a.push(Text(\"al\" + \"ice\"))\n"
         "  step p = a[0]\n"
         "  step _y = b.push(p)\n"
-        "  release a\n"
         "  match b[0] {\n"
         "    Text(s) => println(s),\n"
         "  }\n"
@@ -553,7 +551,6 @@ def test_copy_allows_safe_push_into_other_container(tmp_path):
         "  step _x = a.push(\"ab\" + \"cd\")\n"
         "  step p = a[0]\n"
         "  step _y = b.push(copy p)\n"
-        "  release a\n"
         "  println(b[0])\n"
         "  0\n"
         "}\n"

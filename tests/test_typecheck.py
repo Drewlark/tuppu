@@ -234,17 +234,6 @@ def test_tablets_push_wrong_element_type():
     )
 
 
-def test_release_non_tablets():
-    fails(
-        "fn main() -> i32 {\n"
-        "  mut x: i64 = 5\n"
-        "  release x\n"
-        "  0\n"
-        "}\n",
-        "not a tablets",
-    )
-
-
 def test_main_must_return_i32():
     fails(
         "fn main() -> i64 { 0 }\n",

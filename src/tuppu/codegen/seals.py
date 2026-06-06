@@ -258,11 +258,11 @@ class SealsMixin:
                             arg.name,
                         )
                         if not transferred:
-                            coerced = self._deep_clone_if_cleanup_bearing(
+                            coerced = self._force_root_cleanup_value(
                                 coerced, for_transfer=True,
                             )
                     elif self._is_borrow_source_expr(arg):
-                        coerced = self._deep_clone_if_cleanup_bearing(
+                        coerced = self._force_root_cleanup_value(
                             coerced, for_transfer=True,
                         )
                     # else: fresh-owned rvalue is already rooted by the
@@ -427,10 +427,12 @@ class SealsMixin:
             # about to carry.
             self._transfer_ownership_out(body.name)
         elif isinstance(body, (A.Field, A.Index)):
-            # Field/Index tail: the aliased bytes live in some
-            # container; clone so the returned match value is
-            # independently owned and safe after scope-exit releases.
-            val = self._deep_clone_if_cleanup_bearing(val)
+            # Field/Index tail: the value aliases bytes in some
+            # container. Under the tracing GC we don't clone — the
+            # match result keeps the aliased storage reachable. Spill
+            # to a rooted slot so a collection before the caller
+            # consumes the result can't reclaim it.
+            val = self._force_root_cleanup_value(val, for_transfer=True)
         return val
 
     def _bind_variant_pattern(
@@ -457,20 +459,18 @@ class SealsMixin:
                 inbounds=True,
             )
             val = self.builder.load(field_ptr)
-            # Match binders on cleanup-bearing payloads are implicit-
-            # copied so the arm body can freely mutate the scrutinee's
-            # source without dangling the binder. Deep-cloned binder
-            # becomes a regular owning step binding — transfer-on-tail
-            # moves it out on return, scope-exit releases it
-            # otherwise. The alternative was requiring users to write
-            # `step n = copy name` at the top of every arm that
-            # touches the scrutinee, which turned out to be the
-            # majority of match arms in real parsers.
+            # Match binders alias the scrutinee's payload. Under the
+            # tracing GC there's no implicit copy: the binder reads the
+            # payload bytes directly and the collector keeps the
+            # scrutinee's storage alive for as long as the binder (or
+            # anything derived from it) is reachable. A user who wants
+            # an independent value writes `step n = copy name`. We
+            # still spill+root the binder so a collection inside the
+            # arm body can't reclaim the payload mid-use.
             if self._is_cleanup_bearing_ty(val.type):
-                val = self._deep_clone_if_cleanup_bearing(val)
-                slot = self._alloca_entry(val.type, f"{binder}.cleanup")
+                slot = self._alloca_entry(val.type, f"{binder}.root")
                 self.builder.store(val, slot)
-                self._maybe_register_cleanup(binder, val.type, slot)
+                self._register_gc_root(slot, val.type)
             self._bind(binder, Variable(
                 is_mut=False, ir_ref=val, value_ty=val.type,
             ))

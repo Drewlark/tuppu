@@ -392,11 +392,11 @@ class DVecMixin:
                         arg_expr.name,
                     )
                     if not res:
-                        v = self._deep_clone_if_cleanup_bearing(
+                        v = self._force_root_cleanup_value(
                             v, for_transfer=True,
                         )
                 elif self._is_borrow_source_expr(arg_expr):
-                    v = self._deep_clone_if_cleanup_bearing(
+                    v = self._force_root_cleanup_value(
                         v, for_transfer=True,
                     )
             self.builder.call(self._get_dvec_push(info), [ptr, v])

@@ -414,7 +414,6 @@ def test_variant_ctor_deep_clones_borrow_str(tmp_path):
         "  mut store: tablets[4]str\n"
         "  step _x = store.push(\"ab\" + \"cd\")\n"
         "  step h = wrap(store)\n"
-        "  release store\n"
         "  match h {\n"
         "    Some(s) => println(s),\n"
         "  }\n"

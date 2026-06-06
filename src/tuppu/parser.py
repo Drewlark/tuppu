@@ -649,7 +649,6 @@ class Parser:
         if t.kind is Tok.WHILE:  return self.parse_while()
         if t.kind is Tok.FOR:    return self.parse_for()
         if t.kind is Tok.YIELD:  return self.parse_yield()
-        if t.kind is Tok.RELEASE: return self.parse_release()
         # Parse an expression; if it's followed by `=` or an aug-op,
         # treat it as an assignment whose target is that expression.
         # Otherwise it's just an expression statement.
@@ -709,11 +708,6 @@ class Parser:
         return _at(tok, A.Binding(
             is_mut=is_mut, name=name, type_ann=type_ann, init=init,
         ))
-
-    def parse_release(self) -> A.ReleaseStmt:
-        start = self.eat(Tok.RELEASE)
-        name = self.eat(Tok.IDENT, "name after release").value
-        return _at(start, A.ReleaseStmt(name=name))
 
     def parse_while(self) -> A.While:
         start = self.eat(Tok.WHILE)
