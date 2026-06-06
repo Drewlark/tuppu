@@ -116,46 +116,6 @@ class StrsMixin:
             )
         return self._snprintf
 
-    # --- release -------------------------------------------------------
-
-    def _get_str_release(self) -> ir.Function:
-        """`__tuppu_str_release(s: *str)` — `if s.cap > 0 free(s.ptr)`.
-        No-op for borrowed (literal) strings."""
-        if self._str_release is not None:
-            return self._str_release
-        str_ty = self._str_ty()
-        fn = ir.Function(
-            self.module,
-            ir.FunctionType(ir.VoidType(), [str_ty.as_pointer()]),
-            name="__tuppu_str_release",
-        )
-        fn.args[0].name = "s"
-        entry = fn.append_basic_block("entry")
-        do_free = fn.append_basic_block("free")
-        skip = fn.append_basic_block("skip")
-        b = ir.IRBuilder(entry)
-        cap_ptr = b.gep(
-            fn.args[0], [ir.Constant(I32, 0), ir.Constant(I32, 2)],
-            inbounds=True,
-        )
-        cap = b.load(cap_ptr)
-        is_owned = b.icmp_signed(">", cap, ir.Constant(I64, 0))
-        b.cbranch(is_owned, do_free, skip)
-
-        b.position_at_end(do_free)
-        ptr_ptr = b.gep(
-            fn.args[0], [ir.Constant(I32, 0), ir.Constant(I32, 0)],
-            inbounds=True,
-        )
-        ptr = b.load(ptr_ptr)
-        b.call(self._get_free(), [ptr])
-        b.branch(skip)
-
-        b.position_at_end(skip)
-        b.ret_void()
-        self._str_release = fn
-        return fn
-
     # --- concat --------------------------------------------------------
 
     def _get_str_concat(self) -> ir.Function:

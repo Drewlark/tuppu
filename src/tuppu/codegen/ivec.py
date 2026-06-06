@@ -409,20 +409,12 @@ class IVecMixin:
                 raise CodegenError("ivec.push argument has no value")
             v = self._coerce(v, info.elem_ty)
             # Cleanup-bearing element types follow the same
-            # transfer/clone discipline as tablets.push: owning Ident
-            # transfers ownership into the ivec; borrows clone; fresh
-            # rvalues pass through.
+            # Under the tracing GC the ivec holds an alias of the pushed
+            # value; spill+root for borrow-source and Ident inputs (fresh
+            # rvalues were already rooted by `_gen_expr`'s chokepoint).
             if self._is_cleanup_bearing_ty(info.elem_ty):
                 arg_expr = args[0]
-                if isinstance(arg_expr, A.Ident):
-                    res = self._transfer_cleanup_into_container(
-                        arg_expr.name,
-                    )
-                    if not res:
-                        v = self._force_root_cleanup_value(
-                            v, for_transfer=True,
-                        )
-                elif self._is_borrow_source_expr(arg_expr):
+                if isinstance(arg_expr, A.Ident) or self._is_borrow_source_expr(arg_expr):
                     v = self._force_root_cleanup_value(
                         v, for_transfer=True,
                     )

@@ -559,11 +559,10 @@ class ModuleMixin:
             value = self._gen_expr(fn.body)
 
             if self._is_terminated():
-                # Body already returned via yield — the yield path unwound
-                # every live cleanup frame (including this one).
+                # Body already returned via yield — the yield path
+                # popped every live GC root frame.
                 return
             if fn.return_type is None:
-                self._emit_frame_cleanups(self._cleanup_frames[-1])
                 self._emit_all_gc_root_pops_for_early_return()
                 self.builder.ret_void()
             else:
@@ -574,25 +573,11 @@ class ModuleMixin:
                     )
                 expected = self._lower_type(fn.return_type)
                 coerced = self._coerce(value, expected)
-                # Block-level codegen already clones Field/Index tails
-                # so the caller gets independently-owned bytes
-                # (see `_gen_block`). No second neuter here; cloning
-                # twice would leave the first clone's heap bytes
-                # unrooted across the second clone's allocation.
-                # Transfer ownership of the return value to the caller
-                # by dropping the chokepoint's cleanup entry — without
-                # this the about-to-fire frame cleanup would release
-                # (and tag-zero) the value being returned, leaving the
-                # caller with a moved-from V or a freed str. The slot
-                # identity comes from the chokepoint's side channel
-                # (`_last_rvalue_root_slot`), so additional codegen
-                # steps that register cleanups in this frame don't
-                # interfere — we transfer the specific entry the body
-                # chokepoint produced, by pointer identity.
-                return_slot = self._last_rvalue_root_slot
-                if return_slot is not None:
-                    self._transfer_cleanup_by_slot(return_slot)
-                self._emit_frame_cleanups(self._cleanup_frames[-1])
+                # Pop every live GC root frame before the ret. Under
+                # the tracing GC there's no scope-exit release walk —
+                # the returned value is reachable through the caller's
+                # consumption site, and any local-only heap is reclaimed
+                # naturally once we leave the function.
                 self._emit_all_gc_root_pops_for_early_return()
                 self.builder.ret(coerced)
         finally:

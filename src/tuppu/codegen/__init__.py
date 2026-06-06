@@ -91,28 +91,20 @@ class Codegen(
         self._int_to_sex: ir.Function | None = None
         self._rat_to_sex: ir.Function | None = None
         self._trap: ir.Function | None = None
-        # Dynamic-string runtime: release (free if cap > 0), concat, slice,
-        # value→str conversions. All built lazily on first use.
-        self._str_release: ir.Function | None = None
+        # Dynamic-string runtime: concat, slice, value→str conversions.
+        # All built lazily on first use.
         self._str_concat: ir.Function | None = None
         self._str_slice: ir.Function | None = None
         self._int_to_str: ir.Function | None = None
         self._sex_to_str: ir.Function | None = None
         self._memcpy: ir.Function | None = None
         self._snprintf: ir.Function | None = None
-        # Per-struct release fns, keyed by id() of the LLVM struct type.
-        # Built lazily; only emitted for structs that transitively hold
-        # cleanup-bearing fields (str / tablets / nested cleanup struct).
-        self._struct_release_cache: dict[int, ir.Function] = {}
-        # Per-struct clone fns, keyed by id(struct_ty). Emitted lazily
-        # on first use at a Field/Index return site, where the
-        # returned value needs independently-owned bytes so the
-        # caller doesn't UAF when the source's cleanup fires first.
+        # Per-struct clone fns, keyed by id(struct_ty). Reached only
+        # through the explicit `copy` keyword now that implicit cloning
+        # has been removed.
         self._struct_clone_cache: dict[int, ir.Function] = {}
-        # Per-seal release + clone fns, keyed by id(seal_ty). Emitted
-        # lazily; only built for seals that transitively hold cleanup-
-        # bearing payload fields.
-        self._seal_release_cache: dict[int, ir.Function] = {}
+        # Per-seal clone fns, keyed by id(seal_ty). Same story — only
+        # `copy` calls these.
         self._seal_clone_cache: dict[int, ir.Function] = {}
         # table name -> (global array, length, lo bound, element LLVM type)
         self._tables: dict[str, tuple[ir.GlobalVariable, int, int, ir.Type]] = {}

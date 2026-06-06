@@ -82,10 +82,12 @@ def test_tablets_transfer_into_struct_field_no_crash(tmp_path):
     assert out == b"alice\nbob\n"
 
 
-def test_double_transfer_second_is_noop(tmp_path):
-    # First push moves the owned str into a; a's slot is zeroed.
-    # Second push reads the (now-empty) slot and pushes an empty str.
-    # Critically: no double-free.
+def test_str_pushed_into_two_containers_aliases_safely(tmp_path):
+    # Both pushes alias the same str heap. Under the tracing GC that's
+    # safe: the bytes stay reachable while either container holds them,
+    # and the collector reclaims them once neither does. No double-free,
+    # no slot-zeroing, no empty-string surprise — both reads see the
+    # original value.
     src = (
         "fn main() -> i32 {\n"
         "  mut a: tablets[4]str\n"
@@ -100,7 +102,7 @@ def test_double_transfer_second_is_noop(tmp_path):
     )
     rc, out = run(src, tmp_path)
     assert rc == 0
-    assert out == b"hi!\n\n"
+    assert out == b"hi!\nhi!\n"
 
 
 # --- variant ctor storage ---------------------------------------------
@@ -374,21 +376,28 @@ def test_seal_binding_releases_payload_at_scope_exit(tmp_path):
     assert out == b"done\n"
 
 
-def test_seal_release_wired_into_ir(tmp_path):
-    # IR-level check that a `step m = Text(...)` binding emits a
-    # __tuppu_seal_<name>_release call at scope exit.
-    from tuppu.driver import compile_to_ir
+def test_seal_payload_reachable_through_binding(tmp_path):
+    # `step m = Text(...)` binds a seal whose payload owns heap bytes.
+    # Under the tracing GC the binding's slot is the root that keeps
+    # those bytes reachable for the binding's lifetime. No explicit
+    # release call is emitted; reachability handles the rest. This test
+    # used to assert IR-shape (`__tuppu_seal_Msg_release` was wired);
+    # post-GC collapse the right question is behavioral — does the
+    # program run correctly without crashing under stress?
     src = (
         "seal Msg { Text(str), Silent }\n"
         "fn main() -> i32 {\n"
         "  step m = Text(\"hi\" + \"!\")\n"
+        "  match m {\n"
+        "    Text(s) => println(s),\n"
+        "    Silent => println(\"silent\"),\n"
+        "  }\n"
         "  0\n"
         "}\n"
     )
-    ir = compile_to_ir(src)
-    # Release helper is defined and a call is emitted at main's exit.
-    assert "define void @\"__tuppu_seal_Msg_release\"" in ir
-    assert "call void @\"__tuppu_seal_Msg_release\"" in ir
+    rc, out = run(src, tmp_path)
+    assert rc == 0
+    assert out == b"hi!\n"
 
 
 def test_tablets_of_seal_walks_payload_on_release(tmp_path):

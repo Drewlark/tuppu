@@ -497,19 +497,6 @@ def test_nested_concat_inside_call_no_leak(tmp_path):
     assert lines[999] == b"ab999"
 
 
-def test_mut_str_param_release_is_wired(tmp_path):
-    # Compile-only check: a mut str param needs a release call so a
-    # reassignment to a heap value doesn't leak at scope exit. Non-mut
-    # params stay SSA with cap=0 (nothing to free), so this test uses
-    # `mut` deliberately.
-    src = (
-        'fn maybe_grow(mut s: str) { println(s) }\n'
-        'fn main() -> i32 { maybe_grow("hi")\n 0 }\n'
-    )
-    ir = compile_to_ir(src)
-    assert "__tuppu_str_release" in ir
-
-
 def test_slice_syntax_basic(tmp_path):
     src = (
         'fn main() -> i32 {\n'
@@ -579,21 +566,6 @@ def test_slice_non_str_rejected():
             '  0\n'
             '}\n'
         )
-
-
-def test_str_rvalue_temp_release_is_wired(tmp_path):
-    # `println("foo" + "bar")` must register an anonymous cleanup for
-    # the concat result — the IR should show at least one release call
-    # in main after the concat. Uses `+` since it's the native path
-    # that doesn't require stdlib.
-    src = (
-        'fn main() -> i32 {\n'
-        '  println("foo" + "bar")\n'
-        '  0\n'
-        '}\n'
-    )
-    ir = compile_to_ir(src)
-    assert "__tuppu_str_release" in ir
 
 
 # --- stdlib helpers --------------------------------------------------------

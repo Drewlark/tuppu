@@ -36,30 +36,14 @@ class TabletsMixin:
             # source — Field/Index/StringLit, or an Ident naming a
             # borrow binding). The three-way split keeps
             # push(fresh_call()) as a single malloc.
-            deferred_slot: ir.Value | None = None
             if self._is_cleanup_bearing_ty(info.elem_ty):
-                if isinstance(arg_expr, A.Ident):
-                    # Defer zero so the source slot still reaches the
-                    # element chunks through GC during push's chunk
-                    # allocation. We zero after push returns.
-                    res = self._transfer_cleanup_into_container(
-                        arg_expr.name, defer_zero=True,
-                    )
-                    if res is False:
-                        val = self._force_root_cleanup_value(
-                            val, for_transfer=True,
-                        )
-                    else:
-                        deferred_slot = res  # type: ignore[assignment]
-                elif self._is_borrow_source_expr(arg_expr):
+                if isinstance(arg_expr, A.Ident) or self._is_borrow_source_expr(arg_expr):
                     val = self._force_root_cleanup_value(
                         val, for_transfer=True,
                     )
-                # else: fresh-owned rvalue, transfer by default.
-            pushed = self.builder.call(self._get_tablets_push(info), [ptr, val])
-            if deferred_slot is not None:
-                self._zero_transferred_slot(deferred_slot)
-            return pushed
+                # else: fresh-owned rvalue is already rooted by
+                # `_gen_expr`'s chokepoint.
+            return self.builder.call(self._get_tablets_push(info), [ptr, val])
         raise CodegenError(f"tablets has no method {method!r}")
 
     def _gen_tablets_field(self, var: Variable, field_name: str) -> ir.Value:
@@ -217,13 +201,6 @@ class TabletsMixin:
                 info.N, info.elem_ty, info.node_ty, info.tablets_ty, info.suffix,
             )
         return info.get_addr
-
-    def _get_tablets_release(self, info: TabletsInfo) -> ir.Function:
-        if info.release is None:
-            info.release = self._build_tablets_release(
-                info.N, info.elem_ty, info.node_ty, info.tablets_ty, info.suffix,
-            )
-        return info.release
 
     def _build_tablets_push(
         self, N: int, elem_ty: ir.Type,
@@ -414,96 +391,6 @@ class TabletsMixin:
         b.ret(slot)
         return fn
 
-    def _build_tablets_release(
-        self, N: int, elem_ty: ir.Type,
-        node_ty: ir.IdentifiedStructType, tablets_ty: ir.LiteralStructType,
-        suffix: str,
-    ) -> ir.Function:
-        # When the element type is cleanup-bearing (str / struct-with-
-        # cleanup / nested tablets), the tablets release walks each
-        # chunk's occupied slots and dispatches the appropriate release
-        # on each, then frees the chunk. This ensures `mut t:
-        # tablets[N]str` with heap-owned str elements doesn't leak its
-        # bytes at scope exit. Ownership-transfer semantics at push /
-        # struct-lit sites make the caller's cleanup no-op, so the
-        # element-walk here can safely free without risking double-free.
-        element_release = self._element_release_fn(elem_ty)
-
-        fn = ir.Function(
-            self.module,
-            ir.FunctionType(ir.VoidType(), [tablets_ty.as_pointer()]),
-            name=f"__tuppu_tbls_{suffix}_release",
-        )
-        fn.args[0].name = "t"
-        t_ptr = fn.args[0]
-
-        ZERO_I32 = ir.Constant(I32, 0)
-        null_node = ir.Constant(node_ty.as_pointer(), None)
-
-        entry = fn.append_basic_block("entry")
-        loop  = fn.append_basic_block("loop")
-        body  = fn.append_basic_block("body")
-        done  = fn.append_basic_block("done")
-
-        b = ir.IRBuilder(entry)
-        head_addr = b.gep(t_ptr, [ZERO_I32, ZERO_I32], inbounds=True)
-        tail_addr = b.gep(t_ptr, [ZERO_I32, ir.Constant(I32, 1)], inbounds=True)
-        len_addr  = b.gep(t_ptr, [ZERO_I32, ir.Constant(I32, 2)], inbounds=True)
-        head = b.load(head_addr)
-        b.branch(loop)
-
-        b.position_at_end(loop)
-        cur_phi = b.phi(node_ty.as_pointer(), "cur")
-        cur_phi.add_incoming(head, entry)
-        is_null = b.icmp_signed("==", cur_phi, null_node)
-        b.cbranch(is_null, done, body)
-
-        b.position_at_end(body)
-
-        # Per-element release walk for cleanup-bearing element types.
-        # Iterates `used` slots of the current chunk; each slot gets
-        # the appropriate release. Scalar elements skip this entirely
-        # and we just free the chunk as before.
-        if element_release is not None:
-            used = b.load(b.gep(
-                cur_phi, [ZERO_I32, ir.Constant(I32, 1)], inbounds=True,
-            ))
-            rel_loop = fn.append_basic_block("rel.loop")
-            rel_body = fn.append_basic_block("rel.body")
-            rel_done = fn.append_basic_block("rel.done")
-            start_bb = b.block
-            b.branch(rel_loop)
-
-            b.position_at_end(rel_loop)
-            i_phi = b.phi(I64, "i")
-            i_phi.add_incoming(ir.Constant(I64, 0), start_bb)
-            cont = b.icmp_signed("<", i_phi, used)
-            b.cbranch(cont, rel_body, rel_done)
-
-            b.position_at_end(rel_body)
-            slot = b.gep(
-                cur_phi, [ZERO_I32, ZERO_I32, i_phi], inbounds=True,
-            )
-            b.call(element_release, [slot])
-            i_next = b.add(i_phi, ir.Constant(I64, 1))
-            i_phi.add_incoming(i_next, b.block)
-            b.branch(rel_loop)
-
-            b.position_at_end(rel_done)
-
-        next_node = b.load(b.gep(cur_phi, [ZERO_I32, ir.Constant(I32, 2)], inbounds=True))
-        raw = b.bitcast(cur_phi, I8.as_pointer())
-        b.call(self._get_free(), [raw])
-        cur_phi.add_incoming(next_node, b.block)
-        b.branch(loop)
-
-        b.position_at_end(done)
-        b.store(null_node, head_addr)
-        b.store(null_node, tail_addr)
-        b.store(ir.Constant(I64, 0), len_addr)
-        b.ret_void()
-        return fn
-
     def _get_tablets_clone(self, info: TabletsInfo) -> ir.Function:
         """Lazily build + cache the deep-clone helper for a tablets type.
         Clone walks the source chain, clones each element if it's
@@ -648,29 +535,6 @@ class TabletsMixin:
         self._in_helper_emission = saved_helper
         self.builder = saved_builder
         return fn
-
-    def _element_release_fn(self, elem_ty: ir.Type) -> "ir.Function | None":
-        """Return the per-slot release fn for a tablets element type,
-        or None if the element has no cleanup (plain scalars, rats,
-        sexes, struct-without-cleanup). The returned fn takes a
-        pointer-to-element; it's the same shape the struct and str
-        release fns already have."""
-        if self._is_str_value(elem_ty):
-            return self._get_str_release()
-        inner = self._tablets_info_for(elem_ty)
-        if inner is not None:
-            return inner.release
-        if (
-            self._struct_fields_for(elem_ty) is not None
-            and self._struct_needs_cleanup(elem_ty)
-        ):
-            return self._get_struct_release(elem_ty)
-        if (
-            self._seal_key_for_ty(elem_ty) is not None
-            and self._seal_needs_cleanup(elem_ty)
-        ):
-            return self._get_seal_release(elem_ty)
-        return None
 
     def _tablets_info_for(self, value_ty: ir.Type) -> TabletsInfo | None:
         """Given an LLVM type, return the TabletsInfo if it's a tablets struct."""

@@ -387,15 +387,7 @@ class DVecMixin:
             v = self._coerce(v, info.elem_ty)
             if self._is_cleanup_bearing_ty(info.elem_ty):
                 arg_expr = args[0]
-                if isinstance(arg_expr, A.Ident):
-                    res = self._transfer_cleanup_into_container(
-                        arg_expr.name,
-                    )
-                    if not res:
-                        v = self._force_root_cleanup_value(
-                            v, for_transfer=True,
-                        )
-                elif self._is_borrow_source_expr(arg_expr):
+                if isinstance(arg_expr, A.Ident) or self._is_borrow_source_expr(arg_expr):
                     v = self._force_root_cleanup_value(
                         v, for_transfer=True,
                     )

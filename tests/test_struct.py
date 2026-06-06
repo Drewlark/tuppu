@@ -792,9 +792,10 @@ def test_struct_with_tablets_field_no_leak(tmp_path):
 
 
 def test_struct_nested_cleanup(tmp_path):
-    # Outer struct's release recursively drains Inner, which drains
-    # its str field. IR should contain both struct releases plus the
-    # str release that Inner dispatches to.
+    # Outer holds Inner holds heap str. Under the tracing GC the outer
+    # binding's slot keeps the whole graph reachable; no manual release
+    # walk is emitted. This test used to assert IR-shape (release fns
+    # wired); now it just confirms the program produces correct output.
     src = (
         "tablet Inner { s: str }\n"
         "tablet Outer { inner: Inner }\n"
@@ -806,12 +807,6 @@ def test_struct_nested_cleanup(tmp_path):
     )
     _, out, _ = run_with_stdlib(src, tmp_path)
     assert out == b"ab\n"
-    # For the IR spot-check use a stdlib-free equivalent (`+` operator)
-    # so compile_to_ir doesn't need the fn table populated.
-    ir_src = src.replace('str_concat("a", "b")', '"a" + "b"')
-    ir = compile_to_ir(ir_src)
-    assert "__tuppu_struct_Outer_release" in ir
-    assert "__tuppu_struct_Inner_release" in ir
 
 
 def test_struct_without_cleanup_has_no_release_fn():

@@ -516,13 +516,10 @@ class StmtMixin:
         return val
 
     def _emit_all_cleanups_for_early_return(self) -> None:
-        """Emit release calls for every live cleanup frame in the
-        current function, innermost first. Used by yield to unwind
-        before the ret. Also emits a cumulative GC pop_roots over
-        every live frame so the shadow stack balance matches the
-        runtime call path."""
-        for frame in reversed(self._cleanup_frames):
-            self._emit_frame_cleanups(frame)
+        """Emit cumulative GC pop_roots over every live frame so the
+        shadow stack balance matches the runtime call path on an
+        early return (yield). Under the tracing GC there are no
+        per-frame release walks to emit — only the root pops."""
         self._emit_all_gc_root_pops_for_early_return()
 
     def _gen_binding(self, b: A.Binding) -> None:
@@ -585,16 +582,11 @@ class StmtMixin:
             # bearing fields. The SSA value stays the read path (reads
             # remain direct, reassignment impossible), the slot exists
             # purely for release dispatch.
-            #
-            # `step x = y` (Ident-init) is a BORROW: x shares y's
-            # heap bytes, y already owns, registering x would
-            # double-free at scope exit. Skip cleanup; record
-            # `transfer_on_tail` so if x flows out as a block-tail
-            # expression, we transfer ownership of the underlying
-            # owner instead of x itself. Field-init (`step x = r.name`)
-            # follows the same reasoning — the enclosing struct owns,
-            # x is a borrow — but there's no single Variable to
-            # transfer from; ownership stays with the struct.
+            # For owning step bindings (fresh rvalues), spill to an
+            # addressable slot and root it so the value stays reachable
+            # for the binding's lifetime. Borrow-init forms (Ident /
+            # Field / Index / StringLit) alias existing rooted storage,
+            # so no separate spill is needed.
             needs_cleanup = (
                 self._is_str_value(init_val.type)
                 or (
@@ -606,11 +598,6 @@ class StmtMixin:
                     and self._seal_needs_cleanup(init_val.type)
                 )
             )
-            transfer_on_tail = None
-            # Indexing a container yields a borrow of the container's
-            # element — same semantic as Ident/Field reads. Registering
-            # cleanup on the binding would double-free against the
-            # container's own release on scope exit.
             is_borrow_init = isinstance(
                 b.init, (A.Ident, A.Field, A.Index, A.StringLit),
             )
@@ -619,24 +606,8 @@ class StmtMixin:
                 cleanup_slot = self._alloca_entry(init_val.type, f"{b.name}.cleanup")
                 self.builder.store(init_val, cleanup_slot)
                 self._maybe_register_cleanup(b.name, init_val.type, cleanup_slot)
-            elif needs_cleanup and isinstance(b.init, A.Ident):
-                # Redirect tail-transfer to the source. If the source is
-                # itself a borrow, chain through; if it's a param or
-                # untracked binding, transfer_on_tail stays None and the
-                # borrowed value leaves as-is (safe when the true owner
-                # lives in an outer scope).
-                try:
-                    src_var = self._lookup(b.init.name)
-                except CodegenError:
-                    src_var = None
-                if src_var is not None:
-                    if src_var.transfer_on_tail is not None:
-                        transfer_on_tail = src_var.transfer_on_tail
-                    elif self._frame_has_entry(b.init.name):
-                        transfer_on_tail = b.init.name
             self._bind(b.name, Variable(
                 is_mut=False, ir_ref=init_val, value_ty=init_val.type,
-                transfer_on_tail=transfer_on_tail,
             ))
             if is_wedge_binding:
                 # `push_root` needs an addressable slot — the wedge
@@ -657,63 +628,28 @@ class StmtMixin:
     def _maybe_register_cleanup(
         self, name: str, value_ty: ir.Type, slot: ir.Value,
     ) -> None:
-        """If `value_ty` is a cleanup-having type, record a release call
-        for the innermost cleanup frame so it fires automatically at
-        scope exit. Handled: tablets, the built-in str, user structs
-        that (transitively) hold any of those, and seals whose
-        variants carry cleanup-bearing payloads.
+        """Register the binding's slot as a GC root if `value_ty` has
+        anything for the collector to trace. Under the tracing GC there
+        is no scope-exit release: the slot just needs to stay reachable
+        for as long as it's live. `_register_gc_root` is a no-op for
+        scalar types with no traceable pointers, so this is safe to
+        call unconditionally for any binding type.
 
-        Also emits a GC root push for the slot if the type has
-        pointer fields. Tracked count is popped at frame exit."""
+        The name reflects the old behavior (also registering a release
+        call into the cleanup frame); the release half is gone with
+        the manual-memory layer. Kept for now to minimize churn at the
+        many call sites; will be renamed in a follow-up."""
         if not self._cleanup_frames:
             return
-        info = self._tablets_info_for(value_ty)
-        if info is not None:
-            self._cleanup_frames[-1].append(
-                (self._get_tablets_release(info), slot, name),
-            )
+        if self._is_ivec_value(value_ty) or self._is_dvec_value(value_ty):
+            # ivec/dvec: only the buf pointer needs rooting (kept the
+            # storage and per-element heap allocs reachable across
+            # collections). Original code already only-rooted these.
             self._register_gc_root(slot, value_ty)
             return
-        if self._is_ivec_value(value_ty):
-            # ivec has no manual release — GC handles the storage and
-            # per-element heap allocs. We still need to root the slot
-            # so the buf pointer stays reachable across collections.
-            self._register_gc_root(slot, value_ty)
-            return
-        if self._is_dvec_value(value_ty):
-            # dvec is the same story as ivec: no release fn, but the
-            # buf pointer needs rooting so the inline T storage stays
-            # reachable across collections.
-            self._register_gc_root(slot, value_ty)
-            return
-        if self._is_str_value(value_ty):
-            self._cleanup_frames[-1].append(
-                (self._get_str_release(), slot, name),
-            )
-            self._register_gc_root(slot, value_ty)
-            return
-        if (
-            self._struct_fields_for(value_ty) is not None
-            and self._struct_needs_cleanup(value_ty)
-        ):
-            self._cleanup_frames[-1].append(
-                (self._get_struct_release(value_ty), slot, name),
-            )
-            # Struct/seal bindings need shadow-stack rooting too —
-            # without it, any heap the struct transitively holds
-            # (e.g. a tablets field's chunks) becomes unreachable
-            # between the binding's own allocations. Under stress
-            # mode the chunks get collected mid-function.
-            self._register_gc_root(slot, value_ty)
-            return
-        if (
-            self._seal_key_for_ty(value_ty) is not None
-            and self._seal_needs_cleanup(value_ty)
-        ):
-            self._cleanup_frames[-1].append(
-                (self._get_seal_release(value_ty), slot, name),
-            )
-            self._register_gc_root(slot, value_ty)
+        # Everything else (tablets, str, struct-with-cleanup, seal-
+        # with-cleanup): same story under GC — just root the slot.
+        self._register_gc_root(slot, value_ty)
 
     def _struct_needs_cleanup(self, struct_ty: ir.Type) -> bool:
         """Does this user struct (transitively) hold any cleanup-bearing
@@ -800,68 +736,6 @@ class StmtMixin:
                 borrowed = self._struct_as_borrow(old, fty)
                 result = b.insert_value(result, borrowed, i)
         return result
-
-    def _get_struct_release(self, struct_ty: ir.Type) -> ir.Function:
-        """Build (once, caching by LLVM-type identity) a release fn for
-        a user struct: `__tuppu_struct_<name>_release(s: *struct_ty)`.
-        GEPs to each cleanup-bearing field and dispatches to the
-        appropriate release — str, tablets, or nested struct. Fields
-        without cleanup are skipped entirely."""
-        cached = self._struct_release_cache.get(id(struct_ty))
-        if cached is not None:
-            return cached
-        name = self._struct_name_for(struct_ty) or "anon"
-        fn = ir.Function(
-            self.module,
-            ir.FunctionType(ir.VoidType(), [struct_ty.as_pointer()]),
-            name=f"__tuppu_struct_{name}_release",
-        )
-        # Cache before body-build so any recursive call through a nested
-        # struct field (via another _get_struct_release) sees the in-
-        # progress function rather than rebuilding it.
-        self._struct_release_cache[id(struct_ty)] = fn
-
-        entry = fn.append_basic_block("entry")
-        b = ir.IRBuilder(entry)
-        s_ptr = fn.args[0]
-        fields = self._struct_fields_for(struct_ty) or []
-        for i, (_fname, fty) in enumerate(fields):
-            if self._is_str_value(fty):
-                field_ptr = b.gep(
-                    s_ptr, [ir.Constant(I32, 0), ir.Constant(I32, i)],
-                    inbounds=True,
-                )
-                b.call(self._get_str_release(), [field_ptr])
-                continue
-            info = self._tablets_info_for(fty)
-            if info is not None:
-                field_ptr = b.gep(
-                    s_ptr, [ir.Constant(I32, 0), ir.Constant(I32, i)],
-                    inbounds=True,
-                )
-                b.call(self._get_tablets_release(info), [field_ptr])
-                continue
-            if (
-                self._struct_fields_for(fty) is not None
-                and self._struct_needs_cleanup(fty)
-            ):
-                field_ptr = b.gep(
-                    s_ptr, [ir.Constant(I32, 0), ir.Constant(I32, i)],
-                    inbounds=True,
-                )
-                b.call(self._get_struct_release(fty), [field_ptr])
-                continue
-            if (
-                self._seal_key_for_ty(fty) is not None
-                and self._seal_needs_cleanup(fty)
-            ):
-                field_ptr = b.gep(
-                    s_ptr, [ir.Constant(I32, 0), ir.Constant(I32, i)],
-                    inbounds=True,
-                )
-                b.call(self._get_seal_release(fty), [field_ptr])
-        b.ret_void()
-        return fn
 
     def _get_struct_clone(self, struct_ty: ir.Type) -> ir.Function:
         """Build (once, caching by LLVM-type identity) a deep-clone fn
@@ -955,93 +829,6 @@ class StmtMixin:
         self._gc_root_counts = saved_counts
         self._in_helper_emission = saved_helper
         self.builder = saved_builder
-        return fn
-
-    def _get_seal_release(self, seal_ty: ir.Type) -> ir.Function:
-        """Build (once, cached by LLVM-type identity) a release fn for a
-        seal: `__tuppu_seal_<tag>_release(*seal_ty)`. Loads the tag,
-        switches on each variant index, and for variants with
-        cleanup-bearing payload fields bitcasts the payload slot to
-        the variant struct and releases each field via its
-        appropriate release helper. Variants with no cleanup-bearing
-        fields (including nullary) fall through to the default
-        (no-op) block."""
-        cached = self._seal_release_cache.get(id(seal_ty))
-        if cached is not None:
-            return cached
-        tag = self._seal_fn_suffix(seal_ty)
-        fn = ir.Function(
-            self.module,
-            ir.FunctionType(ir.VoidType(), [seal_ty.as_pointer()]),
-            name=f"__tuppu_seal_{tag}_release",
-        )
-        self._seal_release_cache[id(seal_ty)] = fn
-        slot = fn.args[0]
-        slot.name = "s"
-
-        entry = fn.append_basic_block("entry")
-        done = fn.append_basic_block("done")
-        b = ir.IRBuilder(entry)
-        seal_key = self._seal_key_for_ty(seal_ty)
-        variants = self._seal_variants[seal_key]
-        tag_ptr = b.gep(
-            slot, [ir.Constant(I32, 0), ir.Constant(I32, 0)], inbounds=True,
-        )
-        # GEP the payload slot BEFORE the switch (the switch is a
-        # terminator — anything after it in `entry` is invalid IR).
-        payload_ptr = None
-        if len(seal_ty.elements) >= 2:
-            payload_ptr = b.gep(
-                slot, [ir.Constant(I32, 0), ir.Constant(I32, 1)],
-                inbounds=True,
-            )
-        tag_val = b.load(tag_ptr)
-        switch = b.switch(tag_val, done)
-
-        for vidx, (vname, payload_ty) in enumerate(variants):
-            needs = any(
-                self._field_needs_cleanup(fty) for fty in payload_ty.elements
-            )
-            if not needs:
-                continue
-            case_bb = fn.append_basic_block(f"release.{vname}")
-            switch.add_case(ir.Constant(I8, vidx), case_bb)
-            b.position_at_end(case_bb)
-            assert payload_ptr is not None
-            typed = b.bitcast(payload_ptr, payload_ty.as_pointer())
-            for fi, fty in enumerate(payload_ty.elements):
-                field_ptr = b.gep(
-                    typed,
-                    [ir.Constant(I32, 0), ir.Constant(I32, fi)],
-                    inbounds=True,
-                )
-                if self._is_str_value(fty):
-                    b.call(self._get_str_release(), [field_ptr])
-                    continue
-                info = self._tablets_info_for(fty)
-                if info is not None:
-                    b.call(self._get_tablets_release(info), [field_ptr])
-                    continue
-                if (
-                    self._struct_fields_for(fty) is not None
-                    and self._struct_needs_cleanup(fty)
-                ):
-                    b.call(self._get_struct_release(fty), [field_ptr])
-                    continue
-                if (
-                    self._seal_key_for_ty(fty) is not None
-                    and self._seal_needs_cleanup(fty)
-                ):
-                    b.call(self._get_seal_release(fty), [field_ptr])
-                    continue
-            b.branch(done)
-
-        b.position_at_end(done)
-        # After releasing, zero the tag so repeat releases (shouldn't
-        # happen, but the transfer-zeroing path relies on it) walk the
-        # default no-op block.
-        b.store(ir.Constant(I8, 0), tag_ptr)
-        b.ret_void()
         return fn
 
     def _get_seal_clone(self, seal_ty: ir.Type) -> ir.Function:
@@ -1241,32 +1028,13 @@ class StmtMixin:
         assert self.builder is not None
         slot = self._alloca_entry(val.type, ".rvalue.root")
         self.builder.store(val, slot)
-        # Release entry — dispatch by type. Keeps the scope-exit
-        # release machinery's shape consistent, so post-GC-delete
-        # work can sweep them all at once.
-        if self._is_str_value(val.type):
-            release = self._get_str_release()
-        else:
-            info = self._tablets_info_for(val.type)
-            if info is not None:
-                release = self._get_tablets_release(info)
-            elif (
-                self._struct_fields_for(val.type) is not None
-                and self._struct_needs_cleanup(val.type)
-            ):
-                release = self._get_struct_release(val.type)
-            elif (
-                self._seal_key_for_ty(val.type) is not None
-                and self._seal_needs_cleanup(val.type)
-            ):
-                release = self._get_seal_release(val.type)
-            else:
-                release = None
-        if release is not None and not for_transfer:
-            self._cleanup_frames[-1].append(
-                (release, slot, ".rvalue.root"),
-            )
-            self._last_rvalue_root_slot = slot
+        # Under the tracing GC there's no scope-exit release to register —
+        # just root the slot so the value stays reachable until consumed.
+        # `_last_rvalue_root_slot` is retained as a sideband so callers
+        # that used to identify the rvalue slot for ownership transfer
+        # still get a stable handle (the consumers now treat the
+        # transfer as a no-op, but the field is read in module.py).
+        self._last_rvalue_root_slot = None if for_transfer else slot
         self._register_gc_root(slot, val.type)
         return val
 
@@ -1279,46 +1047,16 @@ class StmtMixin:
         value = self._gen_expr(a.value)
         if value is None:
             raise CodegenError("assignment RHS has no value")
-        # Reassignment: release the old value before overwriting.
-        # Covers every cleanup-bearing slot type — str (cap-sentinel
-        # no-ops borrows), tablets (frees the chunk chain), or a
-        # user struct that transitively owns cleanup-bearing fields.
-        # Without this, any prior heap state leaks on reassign.
-        if self._is_str_value(slot_ty):
-            self.builder.call(self._get_str_release(), [slot_ptr])
-        else:
-            info = self._tablets_info_for(slot_ty)
-            if info is not None:
-                self.builder.call(self._get_tablets_release(info), [slot_ptr])
-            elif (
-                self._struct_fields_for(slot_ty) is not None
-                and self._struct_needs_cleanup(slot_ty)
-            ):
-                self.builder.call(
-                    self._get_struct_release(slot_ty), [slot_ptr],
-                )
-            elif (
-                self._seal_key_for_ty(slot_ty) is not None
-                and self._seal_needs_cleanup(slot_ty)
-            ):
-                self.builder.call(
-                    self._get_seal_release(slot_ty), [slot_ptr],
-                )
-        # Ownership into the slot: three-way split matching push /
-        # struct-lit. Owning Ident transfers its cleanup; a fresh-
-        # owned rvalue passes through unchanged (no wasted clone);
-        # borrow source (or Ident naming a borrow) gets a deep-clone.
+        # Reassignment under the tracing GC: the previous value at the
+        # slot just becomes unreachable; the collector reclaims it
+        # later. No explicit release walk needed.
+
+        # Assignment under the tracing GC: the slot aliases the RHS.
+        # Spill+root Ident and borrow-source values; fresh rvalues
+        # were already rooted by `_gen_expr`'s chokepoint.
         coerced = self._coerce(value, slot_ty)
         if self._is_cleanup_bearing_ty(slot_ty):
-            if isinstance(a.value, A.Ident):
-                transferred = self._transfer_cleanup_into_container(
-                    a.value.name,
-                )
-                if not transferred:
-                    coerced = self._force_root_cleanup_value(
-                        coerced, for_transfer=True,
-                    )
-            elif self._is_borrow_source_expr(a.value):
+            if isinstance(a.value, A.Ident) or self._is_borrow_source_expr(a.value):
                 coerced = self._force_root_cleanup_value(
                     coerced, for_transfer=True,
                 )

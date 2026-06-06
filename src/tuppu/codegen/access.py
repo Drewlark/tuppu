@@ -167,15 +167,12 @@ class AccessMixin:
         info = self._get_tablets(e.size, elem_ty, elem_is_wedge=elem_is_wedge)
         slot = self._alloca_entry(info.tablets_ty, ".tbls.lit")
         self.builder.store(ir.Constant(info.tablets_ty, None), slot)
-        # Register cleanup BEFORE pushing so a push-then-error path
-        # still frees what was already allocated. Anonymous entry.
-        # GC root push so tablets chunks (head/tail ptrs inside the
-        # tablets value) stay reachable when the fields being stored
-        # trigger collections mid-build.
+        # GC root the slot BEFORE pushing so tablets chunks (head/tail
+        # ptrs inside the tablets value) stay reachable when the fields
+        # being stored trigger collections mid-build. Under the tracing
+        # GC there's no scope-exit release to register — reachability
+        # alone covers the lifetime.
         if self._cleanup_frames:
-            self._cleanup_frames[-1].append(
-                (self._get_tablets_release(info), slot, ".tbls.lit"),
-            )
             self._register_gc_root(slot, info.tablets_ty)
         push_fn = self._get_tablets_push(info)
         for fexpr in e.fields:
@@ -258,29 +255,16 @@ class AccessMixin:
                 raise CodegenError(
                     f"tablet {e.name!r} field {fname!r}: initializer has no value"
                 )
-            # Ownership into the field: transfer from an owning Ident,
-            # pass through a fresh-owned rvalue unchanged, or — for a
-            # borrow source — spill+root the aliased value for GC
-            # reachability. Under the tracing GC the borrow case no
-            # longer deep-clones: the field just aliases the borrowed
-            # storage and the collector keeps both alive. The spill
-            # (for_transfer=True) protects it across allocations until
-            # the struct's own storage holds it.
+            # Under the tracing GC the field aliases whatever storage
+            # `fexpr` denotes — Ident, borrow source, or fresh rvalue.
+            # For Ident and borrow source we spill+root the value so a
+            # collection between extraction and store can't reclaim it;
+            # fresh rvalues were already rooted by `_gen_expr`'s chokepoint.
             if self._is_cleanup_bearing_ty(fty):
-                if isinstance(fexpr, A.Ident):
-                    transferred = self._transfer_cleanup_into_container(
-                        fexpr.name,
-                    )
-                    if not transferred:
-                        fv = self._force_root_cleanup_value(
-                            fv, for_transfer=True,
-                        )
-                elif self._is_borrow_source_expr(fexpr):
+                if isinstance(fexpr, A.Ident) or self._is_borrow_source_expr(fexpr):
                     fv = self._force_root_cleanup_value(
                         fv, for_transfer=True,
                     )
-                # else: fresh rvalue already rooted by the `_gen_expr`
-                # chokepoint when `fexpr` was evaluated.
             value = self.builder.insert_value(value, self._coerce(fv, fty), i)
         return value
 

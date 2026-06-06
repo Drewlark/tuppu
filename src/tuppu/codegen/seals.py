@@ -247,26 +247,14 @@ class SealsMixin:
                         f"variant {variant_name!r} arg {i} has no value"
                     )
                 coerced = self._coerce(v, expected_ty)
-                # Variant payload is a long-lived container: same
-                # three-way split as push / struct-lit / assign.
-                # Owning Ident transfers; fresh-owned rvalue passes
-                # through; borrow (or Ident naming a borrow) gets
-                # deep-cloned.
+                # Variant payload aliases the source under the tracing
+                # GC. Spill+root Ident and borrow-source inputs; fresh
+                # rvalues are already rooted by `_gen_expr`'s chokepoint.
                 if self._is_cleanup_bearing_ty(expected_ty):
-                    if isinstance(arg, A.Ident):
-                        transferred = self._transfer_cleanup_into_container(
-                            arg.name,
-                        )
-                        if not transferred:
-                            coerced = self._force_root_cleanup_value(
-                                coerced, for_transfer=True,
-                            )
-                    elif self._is_borrow_source_expr(arg):
+                    if isinstance(arg, A.Ident) or self._is_borrow_source_expr(arg):
                         coerced = self._force_root_cleanup_value(
                             coerced, for_transfer=True,
                         )
-                    # else: fresh-owned rvalue is already rooted by the
-                    # `_gen_expr` chokepoint; no extra spill here.
                 field_ptr = self.builder.gep(
                     typed_ptr,
                     [ir.Constant(I32, 0), ir.Constant(I32, i)],
@@ -360,7 +348,6 @@ class SealsMixin:
                 diverged = end_bb.is_terminated
                 if not diverged:
                     val = self._finalize_arm_tail(arm.body, val)
-                    self._emit_frame_cleanups(self._cleanup_frames[-1])
                     self._emit_gc_frame_pop()
                     results.append((val, self.builder.block))
                     self.builder.branch(merge_bb)
@@ -379,7 +366,6 @@ class SealsMixin:
                 diverged = end_bb.is_terminated
                 if not diverged:
                     val = self._finalize_arm_tail(wildcard_arm.body, val)
-                    self._emit_frame_cleanups(self._cleanup_frames[-1])
                     self._emit_gc_frame_pop()
                     results.append((val, self.builder.block))
                     self.builder.branch(merge_bb)
@@ -421,17 +407,12 @@ class SealsMixin:
         correctly for returned borrows / owned values."""
         if val is None:
             return None
-        if isinstance(body, A.Ident):
-            # Owning Ident: transfer cleanup out so the arm's scope-
-            # exit release doesn't free bytes the match result is
-            # about to carry.
-            self._transfer_ownership_out(body.name)
-        elif isinstance(body, (A.Field, A.Index)):
-            # Field/Index tail: the value aliases bytes in some
-            # container. Under the tracing GC we don't clone — the
-            # match result keeps the aliased storage reachable. Spill
-            # to a rooted slot so a collection before the caller
-            # consumes the result can't reclaim it.
+        if isinstance(body, (A.Field, A.Index)):
+            # Field/Index tail: value aliases bytes in some container.
+            # Spill+root so a collection between here and the caller's
+            # consumption site can't reclaim the storage. Ident tails
+            # are already rooted via the binding; fresh rvalues are
+            # already rooted by `_gen_expr`'s chokepoint.
             val = self._force_root_cleanup_value(val, for_transfer=True)
         return val
 

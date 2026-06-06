@@ -265,25 +265,12 @@ class ExprMixin:
             # Ownership transfer on fall-through: if the tail is an Ident
             # bound in this frame with a heap-owning type, drop its
             # cleanup entry so the caller receives the live value. Without
-            # this the scope-exit release frees the heap bytes before the
-            # return, leaving the caller with a dangling pointer.
-            if (
-                not self._is_terminated()
-                and tail_val is not None
-                and isinstance(b.tail, A.Ident)
-            ):
-                self._transfer_ownership_out(b.tail.name)
-            # Field / Index tail of a cleanup-bearing type: the bytes
-            # are owned elsewhere (by a local struct, a container,
-            # etc.). Clone BEFORE firing scope-exit cleanups — the
-            # source's cleanup may run here and free the original
-            # bytes. Cloning into a caller-owned value sidesteps both
-            # the UAF-via-local-cleanup case and the double-free-via-
-            # container-walk case. `for_transfer=True` keeps the clone
-            # GC-rooted across the about-to-fire frame cleanups, but
-            # skips registering the clone for that very same release
-            # walk — the caller takes ownership on return, so a local
-            # release would zero the value being handed back.
+            # Tail of cleanup-bearing type at a Field/Index: spill+root
+            # so the value stays reachable across the block exit (the
+            # collector keeps the source-container's storage alive while
+            # the spilled value references it). Ident tails are already
+            # reachable via the binding's own rooted slot; fresh rvalues
+            # are already rooted by `_gen_expr`'s chokepoint.
             if (
                 not self._is_terminated()
                 and tail_val is not None
@@ -292,10 +279,6 @@ class ExprMixin:
                 tail_val = self._force_root_cleanup_value(
                     tail_val, for_transfer=True,
                 )
-            # Emit cleanups for this frame on fall-through (not on early
-            # return — yield emits its own chain before the ret).
-            if not self._is_terminated():
-                self._emit_frame_cleanups(self._cleanup_frames[-1])
             return tail_val
         finally:
             self.scopes.pop()
@@ -331,114 +314,6 @@ class ExprMixin:
         ):
             return True
         return False
-
-    def _transfer_cleanup_into_container(
-        self, name: str, *, defer_zero: bool = False,
-    ) -> "ir.Value | bool":
-        """Remove the cleanup entry owning `name` — its value is
-        flowing into a long-lived container (tablets push, struct-lit
-        field bound for push, etc.) which takes over ownership. Walks
-        `transfer_on_tail` chains so borrow bindings redirect to their
-        true owners.
-
-        Default: zero-inits the source alloca and returns True. With
-        `defer_zero=True`, returns the source slot without zeroing
-        so the caller can zero AFTER an intermediate op that must
-        still see live chunks (e.g. tablets.push allocates a chunk
-        before storing the value; zeroing first would strand the
-        chunks from GC reachability through the shadow stack).
-        Returns False if no cleanup entry was found."""
-        if not self._cleanup_frames:
-            return False
-        try:
-            var = self._lookup(name)
-        except CodegenError:
-            return False
-        entry_name = (
-            var.transfer_on_tail if var.transfer_on_tail else name
-        )
-        # Innermost-first: with variable shadowing (inner scope
-        # re-binds `x`), `_lookup` returns the inner, so cleanup
-        # eviction should also target the inner frame's entry.
-        for frame in reversed(self._cleanup_frames):
-            for i, (_fn, _ptr, fname) in enumerate(frame):
-                if fname == entry_name:
-                    slot = _ptr
-                    frame.pop(i)
-                    if defer_zero:
-                        return slot
-                    self._zero_transferred_slot(slot)
-                    return True
-        return False
-
-    def _zero_transferred_slot(self, slot: ir.Value) -> None:
-        """Write a zero-initialized value to a transferred alloca so any
-        subsequent release walk (explicit or auto) is a no-op on it.
-        Safe because the container now holds the real pointers; the
-        source slot's value is semantically "moved-from" and users
-        shouldn't rely on reading it back."""
-        assert self.builder is not None
-        if not isinstance(slot.type, ir.PointerType):
-            return
-        slot_ty = slot.type.pointee
-        self.builder.store(ir.Constant(slot_ty, None), slot)
-
-    def _transfer_ownership_out(self, name: str) -> None:
-        """Remove the cleanup entry that owns the value flowing out via
-        `name`'s tail position. If `name` is a borrow (its Variable has
-        `transfer_on_tail` set), redirect to that source — the actual
-        heap owner. Used when a block's tail expression returns a
-        locally-bound value so the scope-exit release doesn't fire on
-        the escaping heap."""
-        if not self._cleanup_frames:
-            return
-        try:
-            var = self._lookup(name)
-        except CodegenError:
-            var = None
-        entry_name = (
-            var.transfer_on_tail if var is not None and var.transfer_on_tail
-            else name
-        )
-        frame = self._cleanup_frames[-1]
-        for i, (_fn, _ptr, fname) in enumerate(frame):
-            if fname == entry_name:
-                frame.pop(i)
-                return
-
-    def _transfer_cleanup_by_slot(self, slot: ir.Value) -> bool:
-        """Drop the cleanup entry whose spill slot is exactly `slot`,
-        searching from the innermost frame outward. Used to transfer
-        ownership of a chokepoint-rooted value (typically a function's
-        return value) without depending on its position in the frame.
-
-        The slot identity comes from `self._last_rvalue_root_slot`,
-        which `_force_root_cleanup_value` sets at registration time —
-        so this is a tight pairing: the caller knows exactly which
-        cleanup it's removing, regardless of what other entries got
-        added before or after. The associated GC root stays pushed;
-        only the release call is suppressed."""
-        for frame in reversed(self._cleanup_frames):
-            for i, (_fn, ptr, _name) in enumerate(frame):
-                if ptr is slot:
-                    frame.pop(i)
-                    return True
-        return False
-
-    def _frame_has_entry(self, name: str) -> bool:
-        if not self._cleanup_frames:
-            return False
-        return any(n == name for _fn, _ptr, n in self._cleanup_frames[-1])
-
-    def _emit_frame_cleanups(
-        self, frame: list[tuple[ir.Function, ir.Value, str]],
-    ) -> None:
-        """Emit release calls for the given cleanup frame, in reverse
-        declaration order — matches C++ RAII / Rust Drop ordering so
-        references between bindings unwind safely."""
-        assert self.builder is not None
-        for release_fn, ptr, _name in reversed(frame):
-            self.builder.call(release_fn, [ptr])
 
     def _gen_gloss_call(
         self, mangled: str, arg_exprs: list[A.Expr],
